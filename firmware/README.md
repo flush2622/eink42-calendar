@@ -1,0 +1,36 @@
+# 预编译固件（v4 · EInk42_UI_v4）
+
+**注意：本目录固件由脱敏源码编译**（默认 WiFi/AP 口令为占位符，见 `sketch/EInk42_UI_v4.ino` 的 `DEF_*`），不含真实口令。真实配置保存在设备 EEPROM。
+
+| 文件 | 说明 | MD5 |
+|---|---|---|
+| EInk42_UI_v4_4096k.bin | 整片镜像（0x0 起一次写全） | `7db02d8edc82c805406822188b3c1d30` |
+| EInk42_UI_v4.ino.bin | 应用分区（0x10000） | `d92b6c4dcd953e1ca5e137058f82bdaa` |
+| EInk42_UI_v4.ino.partitions.bin | 分区表（0x8000，default 3.x） | 见 `md5sum` |
+| boot_4.4.bin | ESP32-C3 IDF4.4 bootloader（0x0） | — |
+
+## 整片烧写
+
+```bash
+python -m esptool --port COM6 --baud 460800 write-flash \
+  --flash-mode dio --flash-freq 40m --flash-size 4MB \
+  0x0 EInk42_UI_v4_4096k.bin
+```
+
+## 分四段烧写（等价）
+
+```bash
+python -m esptool --port COM6 --baud 460800 write-flash \
+  --flash-mode dio --flash-freq 40m --flash-size 4MB \
+  0x0 boot_4.4.bin \
+  0x8000 EInk42_UI_v4.ino.partitions.bin \
+  0xe000 <arduino15>/packages/esp32/hardware/esp32/2.0.17/tools/partitions/boot_app0.bin \
+  0x10000 EInk42_UI_v4.ino.bin
+```
+
+## 说明
+
+- 芯片：ESP32-C3（api1 ROM，需 IDF4.4 bootloader；2.0.17 自带的 13,248 B 版会起不来，故用 12,464 B 的 `boot_4.4.bin`）
+- 编译：`arduino-cli compile --fqbn "esp32:esp32:esp32c3:PartitionScheme=default" sketch` → 约 913 KB（69% Flash / 45 KB RAM）
+- 串口：COM6（CH343），115200
+- **不要**加 `CDCOnBoot=cdc`

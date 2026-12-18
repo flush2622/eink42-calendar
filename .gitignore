@@ -1,0 +1,16 @@
+# 编译产物 / 缓存
+__pycache__/
+*.pyc
+tools/__pycache__/
+*.tmp
+*.log
+
+# 本地机密（不要把真实 WiFi / AP 口令入库）
+secrets.h
+*.env
+.env
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
