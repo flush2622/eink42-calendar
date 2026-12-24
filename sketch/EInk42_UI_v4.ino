@@ -959,17 +959,17 @@ static void drawPage(void) {
           gfText(F_R14, 181, yy, ft4.c_str(), GxEPD_BLACK, 'l', 1, 0);
         }
       }
-      String sdv = wx.shidu;                       // d1 源的 SD 字段自带百分号（如 "95%"），去掉后再拼，避免出现两个 %
+      String sdv = wx.shidu;
       if (sdv.endsWith("%")) sdv.remove(sdv.length() - 1);
       snprintf(buf, sizeof(buf), "湿度%s%%", sdv.c_str());
-      int16_t hw = gfText(F_R14, 148, 285, buf, GxEPD_BLACK, 'l', 1, 0);
-      snprintf(buf2, sizeof(buf2), "空气%s", wx.quality.c_str());
-      if (148 + hw + 4 + gfW(F_R14, buf2) <= 249)
-        gfText(F_R14, 148 + hw + 4, 285, buf2, GxEPD_RED, 'l', 1, 0);
-      else {
-        String q = truncChars(wx.quality, 4);
-        gfText(F_R14, 248, 285, q.c_str(), GxEPD_RED, 'r', 1, 0);
-      }
+      gfText(F_R14, 148, 285, buf, GxEPD_BLACK, 'l', 1, 0);
+      // 空气质量简写（QWeather category 多为 4 字，原样画会压到湿度）：优/良不变，其余 X度污染 → X污
+      String air = wx.quality;
+      if      (air == "轻度污染") air = "轻污";
+      else if (air == "中度污染") air = "中污";
+      else if (air == "重度污染") air = "重污";
+      else if (air == "严重污染") air = "严污";
+      gfText(F_R14, 248, 285, air.c_str(), GxEPD_RED, 'r', 1, 0);   // 右对齐到 x=248，2 字起画于 220，不与左侧湿度相接
     } else {
       gfText(F_R15, 148, 214, "天气获取失败", GxEPD_RED, 'l', 1, 0);
     }
