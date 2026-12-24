@@ -6,9 +6,9 @@
  *
  * 功能
  *  - WiFi + NTP 对时（失败退 HTTP 对时）
- *  - 天气（中国天气网 d1 官方源），实况 + 三日预报 + 湿度 + 空气 + 预警
+ *  - 天气（和风天气 QWeather），实况 + 三日预报 + 湿度 + 空气 + 预警
  *  - 农历 / 干支 / 节日（2019-2050）+ 二十四节气倒计时（表驱动）
- *  - 课表存 EEPROM，网页可改；周末显示咖啡杯
+ *  - 课表存 EEPROM，网页可改；周末显示「周末愉快」
  *  - 水墨山水 / 墨梅（按节气轮换）+ 竖排诗句（按节气选，落款印 = 诗句末字）
  *  - 配网 AP：EInk-School（口令见 DEF_AP_PASS）→ http://192.168.4.1
  *  - 每天 06 / 12 / 18 点整点刷新；网页 /refresh 手动刷
@@ -25,6 +25,9 @@
 #include <time.h>
 #include <sys/time.h>
 #include <esp_sleep.h>
+#if defined(ESP32)
+#include <WiFiClientSecure.h>
+#endif
 #include <GxEPD2_3C.h>
 #include "lunar.h"
 #include "solarterm.h"
@@ -100,9 +103,8 @@ struct Wx {
   String ftype[3], flow[3], fhigh[3];
 } wx;
 char updStr[8] = "--:--";
-static int wxCode = 0;         // 最近一次 weather_index 的 HTTP 码
-static int calCode = 0;        // 最近一次 calendar 的 HTTP 码
-static String wxSnip;          // 最近一次响应头 300 字节，排错用
+static int wxCode = 0;         // 最近一次天气 HTTP 码（和风）
+static String wxSnip;          // 最近一次响应体前 300 字节，排错用
 uint8_t redrawHour = 99;
 
 // 每天只在早/中/晚三个整点刷新（6:00 / 12:00 / 18:00）
@@ -332,161 +334,167 @@ static bool jsonField(const String &s, const char *key, String &out) {
   out = s.substring(i, j);
   return true;
 }
-// ---- 数据源：中国天气网 d1.weather.com.cn ----
-// 实况 + 今日预报 + 预警：/weather_index/<city>.html（约 5.5 KB）
-// 今天/明天/后天 现象与高低温：/calendar_new/<yyyy>/<city>_<yyyymm>.html（约 24 KB，流式只取 3 条）
-static String httpGetWx(const String &url) {
-  WiFiClient client;
+// ---- 数据源：和风天气 QWeather（devapi.qweather.com，HTTPS JSON） ----
+// 实况 /v7/weather/now  → text / temp / humidity / obsTime
+// 三日 /v7/weather/3d    → daily[].textDay / tempMax / tempMin
+// 空气 /v7/air/now       → now.category（优/良/…）
+// 预警 /v7/warning/now   → warning[].text
+// 原中国天气网 d1.weather.com.cn 的 JSON 接口已被 WAF 封（403），故换此源。
+#define QW_KEY  "your-qweather-api-key"   // dev.qweather.com 免费 key，勿把真实 key 提交到公开仓库
+#define QW_HOST "devapi.qweather.com"
+
+#if defined(ESP32)
+// C3 ROM 自带 miniz 的 tinfl（esp32c3.rom.ld 已导出该符号），用它解 gzip。
+extern "C" size_t tinfl_decompress_mem_to_mem(void *pOut_buf, size_t out_buf_len,
+                                              const void *pSrc_buf, size_t src_buf_len, int flags);
+#define TINFL_DECOMPRESS_MEM_TO_MEM_FAILED ((size_t)(-1))
+
+// gzip: [10 字节头(含可选扩展)] + raw deflate + [8 字节 CRC32/ISIZE 尾]
+static String gunzipBody(const String &gz) {
+  const uint8_t *p = (const uint8_t *)gz.c_str();
+  size_t n = gz.length();
+  if (n < 18 || p[0] != 0x1f || p[1] != 0x8b) return gz;   // 非 gzip 原样返回
+  size_t off = 10;
+  if (p[3] & 0x04) { if (off + 2 > n) return gz; off += 2 + (size_t)(p[off] | (p[off + 1] << 8)); }  // FEXTRA
+  if (p[3] & 0x08) { while (off < n && p[off]) off++; if (off < n) off++; }   // FNAME
+  if (p[3] & 0x10) { while (off < n && p[off]) off++; if (off < n) off++; }   // FCOMMENT
+  if (p[3] & 0x02) off += 2;                                                   // FHCRC
+  if (off + 8 > n) return String();
+  static uint8_t out[12288];
+  size_t wrote = tinfl_decompress_mem_to_mem(out, sizeof(out), p + off, n - off - 8, 0);  // 0 = raw deflate
+  if (wrote == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED) return String();
+  String r;
+  r.concat((const char *)out, (unsigned int)wrote);
+  return r;
+}
+
+// 共享结果（C3 单核：任务里先写 body/code，再置完成标志；主任务用 delay 让出）
+static volatile bool g_fetchDone;
+static volatile int  g_fetchCode;
+static String g_fetchBody;
+
+// HTTPS + gzip 解压放进独立大栈任务：mbedTLS 握手吃栈大，默认 loopTask 8KB 会栈溢出
+static void qwFetchTask(void *arg) {
+  String *url = (String *)arg;
+  WiFiClientSecure client;
+  client.setInsecure();                    // 公开天气数据，无需校验证书
   HTTPClient http;
   http.setTimeout(12000);
   http.setReuse(false);
   String body;
-  if (!http.begin(client, url)) return body;
-  http.setUserAgent(F("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"));
-  http.addHeader("Referer", String("http://www.weather.com.cn/weather1d/") + cfg.city + ".shtml");
-  http.addHeader("Accept", "*/*");
-  int code = http.GET();
-  body = http.getString();
-  wxCode = code;
-  wxSnip = body.substring(0, 300);
-  if (code != 200) Serial.printf("wx HTTP %d\n", code);
-  http.end();
-  return (code == 200) ? body : String();
-}
-
-static const char *AQI_TXT[] = {"优", "良", "轻度污染", "中度污染", "重度污染", "严重污染"};
-static const char *aqiText(const String &a) {
-  int v = a.toInt();
-  if (v <= 0) return nullptr;
-  if (v <= 50) return AQI_TXT[0];
-  if (v <= 100) return AQI_TXT[1];
-  if (v <= 150) return AQI_TXT[2];
-  if (v <= 200) return AQI_TXT[3];
-  if (v <= 300) return AQI_TXT[4];
-  return AQI_TXT[5];
-}
-
-// 月历表逐字节流式解析，只留需要的 3 天，避免 24 KB 的 String
-static void calScan(const String &city, int ym, const char dkey[3][9], bool got[3]) {
-  char url[96];
-  snprintf(url, sizeof(url), "http://d1.weather.com.cn/calendar_new/%04d/%s_%04d%02d.html",
-           ym / 100, city.c_str(), ym / 100, ym % 100);
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(15000);
-  http.setReuse(false);
-  if (!http.begin(client, url)) return;
-  http.setUserAgent(F("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"));
-  http.addHeader("Referer", String("http://www.weather.com.cn/weather1d/") + city + ".shtml");
-  http.addHeader("Accept", "*/*");
-  int code = http.GET();
-  calCode = code;
-  if (code != 200) { Serial.printf("cal HTTP %d\n", code); http.end(); return; }
-  WiFiClient *st = http.getStreamPtr();
-
-  char win[17]; uint8_t wn = 0;                 // 滚动 16 字节窗口，找 "date":"YYYYMMDD"
-  static char cap[760];
-  uint16_t cn = 0;
-  int8_t hold = -1;                             // 正在抓第几天
-  uint32_t t0 = millis(), last = millis();
-  while (millis() - t0 < 20000) {
-    if (!st->available()) {
-      if (!http.connected()) break;
-      if (millis() - last > 5000) break;
-      delay(1);
-      continue;
-    }
-    last = millis();
-    char c = st->read();
-    if (wn < 16) win[wn++] = c;
-    else { memmove(win, win + 1, 15); win[15] = c; }
-    if (wn >= 16 && !strncmp(win, "\"date\":\"", 8)) {
-      for (uint8_t k = 0; k < 3; k++)
-        if (!got[k] && !strncmp(win + 8, dkey[k], 8)) { hold = k; cn = 0; }
-    }
-    if (hold >= 0) {
-      if (cn < sizeof(cap) - 1) cap[cn++] = c;
-      if (c == '}' || cn >= sizeof(cap) - 1) {
-        cap[cn] = 0;
-        String o(cap);
-        jsonField(o, "\"max\":\"", wx.fhigh[hold]);
-        jsonField(o, "\"min\":\"", wx.flow[hold]);
-        jsonField(o, "\"w1\":\"", wx.ftype[hold]);
-        if (wx.fhigh[hold].length() && wx.ftype[hold].length()) got[hold] = true;
-        else { wx.fhigh[hold] = ""; wx.flow[hold] = ""; wx.ftype[hold] = ""; }
-        hold = -1;
-      }
-    }
+  int code = 0;
+  if (http.begin(client, *url)) {
+    http.addHeader("Accept", "application/json");
+    code = http.GET();
+    body = http.getString();
   }
   http.end();
+  if (code == 200 && body.length() > 2 && (uint8_t)body[0] == 0x1f && (uint8_t)body[1] == 0x8b)
+    body = gunzipBody(body);               // QWeather 总是返回 gzip
+  g_fetchCode = code;
+  g_fetchBody = body;
+  g_fetchDone = true;
+  vTaskDelete(NULL);
 }
+
+static String httpGetJson(const String &url) {
+  String u = url;
+  g_fetchDone = false;
+  g_fetchCode = 0;
+  g_fetchBody = String();
+  xTaskCreate(qwFetchTask, "qwx", 32768, &u, 3, NULL);   // 32KB 栈，够 mbedTLS 握手
+  uint32_t t0 = millis();
+  while (!g_fetchDone && millis() - t0 < 20000) delay(20);   // 最多等 20s
+  wxCode = g_fetchCode;
+  wxSnip = g_fetchBody.substring(0, 300);
+  if (wxCode != 200) Serial.printf("qw HTTP %d\n", wxCode);
+  return (wxCode == 200) ? g_fetchBody : String();
+}
+
+static String qwUrl(const char *path) {
+  String u = "https://" QW_HOST;
+  u += path; u += "?location="; u += cfg.city; u += "&key=" QW_KEY;
+  return u;
+}
+
+// 第 n 次出现的 key 之后的位置（n 从 0 起），供逐日解析 daily[] 用
+static int nthAfter(const String &s, const char *needle, int n) {
+  int p = 0;
+  for (int i = 0; i <= n; i++) {
+    p = s.indexOf(needle, p);
+    if (p < 0) return -1;
+    p += strlen(needle);
+  }
+  return p;
+}
+static bool readQuoted(const String &s, int at, String &out) {
+  int j = s.indexOf('"', at);
+  if (j < 0) return false;
+  out = s.substring(at, j);
+  return true;
+}
+#endif
 
 static void fetchWeather() {
   wx.ok = false;
   wx.type = ""; wx.wendu = ""; wx.shidu = ""; wx.quality = ""; wx.warn = "";
   for (uint8_t i = 0; i < 3; i++) { wx.ftype[i] = ""; wx.flow[i] = ""; wx.fhigh[i] = ""; }
+  strcpy(updStr, "--:--");
 
-  String body = httpGetWx(String("http://d1.weather.com.cn/weather_index/") + cfg.city + ".html");
-  if (!body.length()) { Serial.println(F("wx: empty")); return; }
+#if !defined(ESP32)
+  Serial.println(F("qw: 需要 ESP32（HTTPS）"));
+  return;
+#else
+  String b;
 
-  // 实况在 dataSK 段（cityDZ 里也有 weather 字段，是今日预报，别取错）
-  int sk = body.indexOf(F("dataSK"));
-  String live = (sk >= 0) ? body.substring(sk) : body;
-  jsonField(live, "\"temp\":\"", wx.wendu);
-  jsonField(live, "\"SD\":\"", wx.shidu);
-  String lw;
-  if (jsonField(live, "\"weather\":\"", lw)) wx.type = lw;
-  String aqi;
-  if (jsonField(live, "\"aqi\":\"", aqi)) { const char *q = aqiText(aqi); if (q) wx.quality = q; }
+  // 实况
+  b = httpGetJson(qwUrl("/v7/weather/now"));
+  if (b.length()) {
+    jsonField(b, "\"text\":\"", wx.type);
+    jsonField(b, "\"temp\":\"", wx.wendu);
+    jsonField(b, "\"humidity\":\"", wx.shidu);
+    String ot;
+    if (jsonField(b, "\"obsTime\":\"", ot) && ot.length() >= 16)   // "2026-12-24T09:50+08:00"
+      ot.substring(11, 16).toCharArray(updStr, sizeof(updStr));       // "09:50"
+  }
 
-  String today;                                  // 今日预报现象，实况缺失时兜底
-  jsonField(body, "\"weather\":\"", today);
-
-  int al = body.indexOf(F("alarmDZ"));
-  if (al >= 0 && sk > al) {
-    String w = body.substring(al, sk);
-    String w5, w7;
-    if (jsonField(w, "\"w5\":\"", w5) && w5.length()) {
-      if (jsonField(w, "\"w7\":\"", w7) && w7.length()) wx.warn = w5 + w7 + "预警";
-      else wx.warn = w5 + "预警";
+  // 三日预报
+  b = httpGetJson(qwUrl("/v7/weather/3d"));
+  if (b.length()) {
+    for (int i = 0; i < 3; i++) {
+      int at = nthAfter(b, "\"textDay\":\"", i);
+      if (at < 0) break;
+      String t; if (readQuoted(b, at, t)) wx.ftype[i] = t;
+      at = nthAfter(b, "\"tempMax\":\"", i); if (at >= 0) { String v; if (readQuoted(b, at, v)) wx.fhigh[i] = v; }
+      at = nthAfter(b, "\"tempMin\":\"", i); if (at >= 0) { String v; if (readQuoted(b, at, v)) wx.flow[i] = v; }
     }
   }
 
-  // 今天/明天/后天：现象 + 高低温
-  time_t now = time(nullptr);
-  struct tm t0;                                  // 按值保存，别用 localtime 的静态缓冲
-  struct tm *tp = localtime(&now);
-  if (!tp) { Serial.println(F("wx: no time")); return; }
-  t0 = *tp;
-  char dkey[3][9];
-  int mon[3];
-  for (uint8_t i = 0; i < 3; i++) {
-    struct tm d = t0;
-    d.tm_mday += i;
-    d.tm_hour = 12; d.tm_min = 0; d.tm_sec = 0;
-    d.tm_isdst = 0;
-    time_t tx = mktime(&d);
-    struct tm *r = localtime(&tx);
-    snprintf(dkey[i], sizeof(dkey[i]), "%04d%02d%02d", r->tm_year + 1900, r->tm_mon + 1, r->tm_mday);
-    mon[i] = (r->tm_year + 1900) * 100 + (r->tm_mon + 1);
-  }
-  bool got[3] = {false, false, false};
-  calScan(cfg.city, mon[0], dkey, got);
-  if (mon[2] != mon[0] && (!got[1] || !got[2])) calScan(cfg.city, mon[2], dkey, got);
+  // 空气
+  b = httpGetJson(qwUrl("/v7/air/now"));
+  if (b.length()) jsonField(b, "\"category\":\"", wx.quality);
 
-  if (!wx.type.length()) wx.type = today;
-  if (!wx.type.length()) wx.type = wx.ftype[0];
+  // 预警：拼成「类型+级别+预警」短文案（如 寒潮蓝色预警），与旧 d1 源格式一致
+  b = httpGetJson(qwUrl("/v7/warning/now"));
+  if (b.length()) {
+    String tn, lv;
+    jsonField(b, "\"typeName\":\"", tn);
+    jsonField(b, "\"level\":\"", lv);
+    if (tn.length()) wx.warn = tn + lv + "预警";
+    else { int at = nthAfter(b, "\"text\":\"", 0); String t; if (at >= 0 && readQuoted(b, at, t)) wx.warn = t; }
+  }
+
   wx.high = wx.fhigh[0];
   wx.low = wx.flow[0];
   wx.ok = wx.type.length() > 0;
 
-  String ut;                                     // 实况观测时间 dataSK."time"
-  if (jsonField(live, "\"time\":\"", ut) && ut.length() >= 5) ut.substring(0, 5).toCharArray(updStr, sizeof(updStr));
   Serial.printf("wx: 实况 %s %s 湿度%s 空气%s%s%s\n", wx.type.c_str(), wx.wendu.c_str(),
                 wx.shidu.c_str(), wx.quality.c_str(), wx.warn.length() ? " 预警:" : "", wx.warn.c_str());
-  Serial.printf("  %s %s %s~%s | %s %s~%s | %s %s~%s\n", dkey[0], wx.ftype[0].c_str(), wx.flow[0].c_str(), wx.fhigh[0].c_str(),
-                dkey[1], wx.ftype[1].c_str(), wx.flow[1].c_str(), wx.fhigh[1].c_str(),
-                dkey[2], wx.ftype[2].c_str(), wx.flow[2].c_str(), wx.fhigh[2].c_str());
+  Serial.printf("  %s %s~%s | %s %s~%s | %s %s~%s\n",
+                wx.ftype[0].c_str(), wx.flow[0].c_str(), wx.fhigh[0].c_str(),
+                wx.ftype[1].c_str(), wx.flow[1].c_str(), wx.fhigh[1].c_str(),
+                wx.ftype[2].c_str(), wx.flow[2].c_str(), wx.fhigh[2].c_str());
+#endif
 }
 
 static bool syncTimeNTP() {
@@ -607,7 +615,7 @@ static void handleStatus() {
 
 static void handleWxDbg() {
   fetchWeather();
-  String s = "code=" + String(wxCode) + " cal=" + String(calCode) + "\n";
+  String s = "code=" + String(wxCode) + "\n";
   s += "snip=" + wxSnip + "\n";
   s += "type=" + wx.type + " temp=" + wx.wendu + " sd=" + wx.shidu + " aqi=" + wx.quality + " warn=" + wx.warn + "\n";
   for (uint8_t i = 0; i < 3; i++)

@@ -1,6 +1,8 @@
 # 预编译固件（v4 · EInk42_UI_v4）
 
-**注意：本目录固件由脱敏源码编译**（默认 WiFi/AP 口令为占位符，见 `sketch/EInk42_UI_v4.ino` 的 `DEF_*`），不含真实口令。真实配置保存在设备 EEPROM。
+**注意：本目录固件由脱敏源码编译**（默认 WiFi/AP 口令、和风天气 API key 均为占位符，见 `sketch/EInk42_UI_v4.ino` 的 `DEF_*` 与 `QW_KEY`），不含真实凭据。真实配置保存在设备 EEPROM。
+
+天气源：和风天气 QWeather（`devapi.qweather.com`），HTTPS+gzip，固件内用 ESP32-C3 ROM 的 miniz 解压、独立大栈任务跑 TLS。
 
 | 文件 | 说明 | MD5 |
 |---|---|---|
