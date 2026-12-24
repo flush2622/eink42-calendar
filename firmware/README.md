@@ -6,8 +6,8 @@
 
 | 文件 | 说明 | MD5 |
 |---|---|---|
-| EInk42_UI_v4_4096k.bin | 整片镜像（0x0 起一次写全） | `db365b9b1383de64b47cf57c91310df4` |
-| EInk42_UI_v4.ino.bin | 应用分区（0x10000） | `48558a65e4a439dd913d0fe2587d9c02` |
+| EInk42_UI_v4_4096k.bin | 整片镜像（0x0 起一次写全） | `458751e2e618736772414726ca7a0957` |
+| EInk42_UI_v4.ino.bin | 应用分区（0x10000） | `ef1168f585ede8f2f1fbc489be6da246` |
 | EInk42_UI_v4.ino.partitions.bin | 分区表（0x8000，default 3.x） | 见 `md5sum` |
 | boot_4.4.bin | ESP32-C3 IDF4.4 bootloader（0x0） | — |
 

@@ -11,7 +11,7 @@
  *  - 课表存 EEPROM，网页可改；周末显示「周末愉快」
  *  - 水墨山水 / 墨梅（按节气轮换）+ 竖排诗句（按节气选，落款印 = 诗句末字）
  *  - 配网 AP：EInk-School（口令见 DEF_AP_PASS）→ http://192.168.4.1
- *  - 每天 06 / 12 / 18 点整点刷新；网页 /refresh 手动刷
+ *  - 每天 06/08/10/12/14/16/18 点整点刷新；网页 /refresh 手动刷
  *
  * 安全提示：WiFi / AP 口令请勿把真实值提交到公开仓库；本文件默认值已脱敏，
  * 真实配置保存在 EEPROM，可通过网页 /save 修改。
@@ -107,8 +107,8 @@ static int wxCode = 0;         // 最近一次天气 HTTP 码（和风）
 static String wxSnip;          // 最近一次响应体前 300 字节，排错用
 uint8_t redrawHour = 99;
 
-// 每天只在早/中/晚三个整点刷新（6:00 / 12:00 / 18:00）
-static const uint8_t REFRESH_SLOTS[] = {6, 12, 18};
+// 每天 6/8/10/12/14/16/18 点整点刷新（早 6 点到晚 6 点，每 2 小时一档）
+static const uint8_t REFRESH_SLOTS[] = {6, 8, 10, 12, 14, 16, 18};
 static bool forceRefresh = false;   // /refresh 手动触发
 
 // ================= 电池省电 =================
