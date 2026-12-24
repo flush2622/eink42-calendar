@@ -7,7 +7,7 @@
 | 文件 | 说明 | MD5 |
 |---|---|---|
 | EInk42_UI_v4_4096k.bin | 整片镜像（0x0 起一次写全） | `db365b9b1383de64b47cf57c91310df4` |
-| EInk42_UI_v4.ino.bin | 应用分区（0x10000） | `22fab397868aaee504d11ff4036fdb96` |
+| EInk42_UI_v4.ino.bin | 应用分区（0x10000） | `48558a65e4a439dd913d0fe2587d9c02` |
 | EInk42_UI_v4.ino.partitions.bin | 分区表（0x8000，default 3.x） | 见 `md5sum` |
 | boot_4.4.bin | ESP32-C3 IDF4.4 bootloader（0x0） | — |
 
@@ -33,6 +33,6 @@ python -m esptool --port COM6 --baud 460800 write-flash \
 ## 说明
 
 - 芯片：ESP32-C3（api1 ROM，需 IDF4.4 bootloader；2.0.17 自带的 13,248 B 版会起不来，故用 12,464 B 的 `boot_4.4.bin`）
-- 编译：`arduino-cli compile --fqbn "esp32:esp32:esp32c3:PartitionScheme=default" sketch` → 约 1,037 KB（79% Flash / 58 KB RAM，含 TLS+gzip 解压）
+- 编译：`arduino-cli compile --fqbn "esp32:esp32:esp32c3:PartitionScheme=default" sketch` → 约 1,040 KB（79% Flash / 58 KB RAM，含 TLS+gzip 解压）
 - 串口：COM6（CH343），115200
 - **不要**加 `CDCOnBoot=cdc`

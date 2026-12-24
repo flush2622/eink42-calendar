@@ -254,8 +254,64 @@ static void cfgDefaults() {
   strncpy(cfg.city, DEF_CITY, sizeof(cfg.city) - 1); cfg.city[sizeof(cfg.city) - 1] = 0;
   strncpy(cfg.cname, DEF_CNAME, sizeof(cfg.cname) - 1); cfg.cname[sizeof(cfg.cname) - 1] = 0;
 }
+// 天气兜底缓存：存 EEPROM（深睡不会丢；LittleFS 在这台机器上损坏挂不上，所以不用它）
+struct WCache {
+  uint32_t magic;
+  uint8_t ok;
+  char type[24], wendu[12], shidu[12], quality[24], warn[48];
+  char ftype[3][20], flow[3][12], fhigh[3][12], upd[8];
+};
+static bool wxFromCache = false;      // true = 当前屏上是兜底缓存而非本次新抓
+
+static void copyUtf8(char *dst, size_t cap, const String &src) {
+  const char *s = src.c_str(); size_t n = src.length();
+  if (n >= cap) n = cap - 1;
+  size_t i = 0, last = 0;
+  while (i < n) {
+    uint8_t c = (uint8_t)s[i];
+    size_t L = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+    if (i + L > n) break;            // 放不下整个字符就丢弃，避免半个字乱码
+    i += L; last = i;
+  }
+  memcpy(dst, s, last); dst[last] = 0;
+}
+
+static void saveWxCache() {
+  WCache c;
+  memset(&c, 0, sizeof(c));
+  c.magic = 0x57583143UL;            // 'WX1C'
+  c.ok = wx.ok ? 1 : 0;
+  copyUtf8(c.type, sizeof(c.type), wx.type);
+  copyUtf8(c.wendu, sizeof(c.wendu), wx.wendu);
+  copyUtf8(c.shidu, sizeof(c.shidu), wx.shidu);
+  copyUtf8(c.quality, sizeof(c.quality), wx.quality);
+  copyUtf8(c.warn, sizeof(c.warn), wx.warn);
+  copyUtf8(c.upd, sizeof(c.upd), String(updStr));
+  for (uint8_t i = 0; i < 3; i++) {
+    copyUtf8(c.ftype[i], sizeof(c.ftype[i]), wx.ftype[i]);
+    copyUtf8(c.flow[i], sizeof(c.flow[i]), wx.flow[i]);
+    copyUtf8(c.fhigh[i], sizeof(c.fhigh[i]), wx.fhigh[i]);
+  }
+  EEPROM.put(sizeof(Cfg), c);
+  EEPROM.commit();                   // 每次成功刷新只写一次 Flash，磨损可忽略
+}
+
+static bool loadWxCache() {
+  WCache c;
+  EEPROM.get(sizeof(Cfg), c);
+  if (c.magic != 0x57583143UL || !c.ok) return false;
+  wx.ok = true; wxFromCache = true;
+  wx.type = c.type; wx.wendu = c.wendu; wx.shidu = c.shidu;
+  wx.quality = c.quality; wx.warn = c.warn;
+  for (uint8_t i = 0; i < 3; i++) { wx.ftype[i] = c.ftype[i]; wx.flow[i] = c.flow[i]; wx.fhigh[i] = c.fhigh[i]; }
+  wx.high = wx.fhigh[0]; wx.low = wx.flow[0];
+  strncpy(updStr, c.upd, sizeof(updStr) - 1); updStr[sizeof(updStr) - 1] = 0;
+  Serial.printf("wx: 已载入 EEPROM 兜底天气 %s %s（观测 %s）\n", wx.type.c_str(), wx.wendu.c_str(), updStr);
+  return true;
+}
+
 static void loadCfg() {
-  EEPROM.begin(sizeof(Cfg));
+  EEPROM.begin(sizeof(Cfg) + sizeof(WCache));
   EEPROM.get(0, cfg);
   if (cfg.magic != CFG_MAGIC || cfg.ssid[0] == 0 || strlen(cfg.pass) < 8 || cfg.city[0] == 0) {
     cfgDefaults();
@@ -435,7 +491,7 @@ static bool readQuoted(const String &s, int at, String &out) {
 }
 #endif
 
-static void fetchWeather() {
+static void fetchWeatherOnce() {
   wx.ok = false;
   wx.type = ""; wx.wendu = ""; wx.shidu = ""; wx.quality = ""; wx.warn = "";
   for (uint8_t i = 0; i < 3; i++) { wx.ftype[i] = ""; wx.flow[i] = ""; wx.fhigh[i] = ""; }
@@ -495,6 +551,38 @@ static void fetchWeather() {
                 wx.ftype[1].c_str(), wx.flow[1].c_str(), wx.fhigh[1].c_str(),
                 wx.ftype[2].c_str(), wx.flow[2].c_str(), wx.fhigh[2].c_str());
 #endif
+}
+
+// 天气外层封装：失败重试（最多 3 次，退避 1.5/3 s）→ 仍失败则保留兜底数据（上次成功或 EEPROM 缓存）
+static void fetchWeather() {
+  Wx bak = wx;                                   // 备份现有数据（可能是开机加载的缓存或上次成功）
+  char bakUpd[8]; memcpy(bakUpd, updStr, sizeof(updStr));
+  for (uint8_t attempt = 0; attempt < 3; attempt++) {
+    fetchWeatherOnce();
+    if (wx.ok) {
+      if (!wx.wendu.length())   wx.wendu = bak.wendu;          // 个别接口没拿到时用上次值补齐，避免留空
+      if (!wx.shidu.length())   wx.shidu = bak.shidu;
+      if (!wx.quality.length()) wx.quality = bak.quality;
+      for (uint8_t i = 0; i < 3; i++) {
+        if (!wx.ftype[i].length()) {
+          wx.ftype[i] = bak.ftype[i]; wx.flow[i] = bak.flow[i]; wx.fhigh[i] = bak.fhigh[i];
+        }
+      }
+      wx.high = wx.fhigh[0]; wx.low = wx.flow[0];
+      wxFromCache = false;
+      saveWxCache();
+      return;
+    }
+    Serial.printf("wx: 第 %u 次抓取失败\n", attempt + 1);
+    wx = bak; memcpy(updStr, bakUpd, sizeof(updStr));            // 恢复备份，绝不用半份数据
+    if (attempt < 2) delay(1500);
+  }
+  if (wx.ok) {
+    wxFromCache = true;
+    Serial.printf("wx: 3 次均失败，兜底用缓存天气 %s %s（观测 %s）\n", wx.type.c_str(), wx.wendu.c_str(), updStr);
+  } else {
+    Serial.println(F("wx: 无兜底缓存可用"));
+  }
 }
 
 static bool syncTimeNTP() {
@@ -603,7 +691,7 @@ static void handleStatus() {
   s += " next=" + String(nd) + (tn ? tn : "-");
   const char *f = festivalOf(t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
   s += " fest=" + String(f ? f : "-");
-  s += " wx=" + (wx.ok ? wx.type + " " + wx.wendu + " " + wx.shidu + " " + wx.quality + " upd " + updStr : String("offline"));
+  s += " wx=" + (wx.ok ? wx.type + " " + wx.wendu + " " + wx.shidu + " " + wx.quality + " upd " + updStr + (wxFromCache ? String("(缓存)") : String("")) : String("offline"));
   s += " warn=" + (wx.warn.length() ? wx.warn : String("-"));
   s += " ssid=" + String(cfg.ssid) + " city=" + String(cfg.city) + " name=" + String(cfg.cname);
   s += " ip=" + (apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
@@ -873,11 +961,11 @@ static void drawPage(void) {
       gfText(F_B32, 58, 190, t1, GxEPD_BLACK, 'c', 1, 0);
       gfText(F_B32, 96, 190, t2, GxEPD_BLACK, 'c', 1, 1);
       snprintf(buf, sizeof(buf), "%d/%d", curM, curD);
-      int16_t w = gfText(F_R14, 40, 219, buf, GxEPD_BLACK, 'l', 1, 0);
+      int16_t w = gfText(F_R14, 30, 219, buf, GxEPD_BLACK, 'l', 1, 0);
       if (nd == 0 && tnxt) snprintf(buf, sizeof(buf), "今日%s", tnxt);
       else if (nd > 0 && tnxt) snprintf(buf, sizeof(buf), "%d天后%s", nd, tnxt);
       else buf[0] = 0;
-      if (buf[0]) gfText(F_R14, 40 + w + 6, 219, buf, GxEPD_RED, 'l', 1, 0);
+      if (buf[0]) gfText(F_R14, 30 + w + 4, 219, buf, GxEPD_RED, 'l', 1, 0);   // 整体左移，给右侧大字温度让位
     }
 
     // ---------- 4. 水墨山水（原曲线图位置） ----------
@@ -1052,6 +1140,7 @@ void setup() {
   SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
 #endif
   loadCfg();
+  loadWxCache();                            // 先把上次成功的天气装上，抓不到也不空屏
   loadTT();
   connectWiFi();
 
